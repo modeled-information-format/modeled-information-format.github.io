@@ -33,7 +33,6 @@ permissions:
 
 jobs:
   automerge:
-    # modeled-information-format/.github main @ ce770d2
     uses: modeled-information-format/.github/.github/workflows/reusable-dependabot-automerge.yml@ce770d2dcd206a73a4a75dcf29d2ba31c1881acc
     # Patch only here: the one required check on main is actionlint, which
     # says nothing about a minor update's behaviour. Org SHA re-pins and image
