@@ -32,12 +32,48 @@ if [ -z "$site" ] || [ -z "$spec" ] || [ -z "$landing" ]; then
   exit 2
 fi
 
+# A trailing slash on a folder argument must not change any path below.
+strip_slashes() {
+  local p="$1"
+  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  printf '%s' "$p"
+}
+site="$(strip_slashes "$site")"
+spec="$(strip_slashes "$spec")"
+landing="$(strip_slashes "$landing")"
+
 failures=0
 miss() {
   echo "check-site: FAIL: $*" >&2
   if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::error::check-site: $*"; fi
   failures=$((failures + 1))
 }
+finish() {
+  if [ "$failures" -gt 0 ]; then
+    echo "check-site: $failures check(s) failed" >&2
+    exit 1
+  fi
+  echo "check-site: all checks passed"
+}
+
+# Without all three folders nothing below can be trusted, so stop here.
+[ -d "$site" ] || miss "--site is not a folder: $site"
+[ -d "$spec" ] || miss "--spec is not a folder: $spec"
+[ -d "$landing" ] || miss "--landing is not a folder: $landing"
+[ "$failures" -eq 0 ] || finish
+
+# --- No symlinks ---------------------------------------------------------------
+# The comparisons below use `find -type f`, which does not see symlinks, and
+# the Pages upload would publish a symlink's target unchecked.
+for dir in "$spec" "$site"; do
+  while IFS= read -r link; do
+    miss "symlink where a file is expected: $link"
+  done < <(find "$dir/." -type l)
+done
+for f in index.html favicon.svg; do
+  [ ! -L "$landing/$f" ] || miss "landing file is a symlink: $landing/$f"
+done
+
 need_file() { [ -f "$site/$1" ] || miss "missing file: /$1"; }
 need_dir() { [ -d "$site/$1" ] || miss "missing folder: /$1/"; }
 
@@ -70,17 +106,32 @@ need_file schema/mif.schema.json
 need_file schema/index.json
 need_dir schema/latest
 if [ -f "$site/schema/index.json" ]; then
-  if ! jq -e . "$site/schema/index.json" > /dev/null; then
-    miss "/schema/index.json is not valid JSON"
+  catalog="$site/schema/index.json"
+  # The shape is checked first, so a catalog that lacks a key is reported as a
+  # failed check and never as a raw jq error.
+  shape_ok=1
+  cat_has() { jq -e "$1" "$catalog" > /dev/null 2>&1; }
+  if ! cat_has '.'; then
+    miss "/schema/index.json is not valid JSON"; shape_ok=0
   else
-    versions="$(jq -r '.versions[]' "$site/schema/index.json")"
-    [ -n "$versions" ] || miss "/schema/index.json lists no versions"
+    cat_has '(.versions | type) == "array" and (.versions | length) > 0 and all(.versions[]; type == "string")' \
+      || { miss "/schema/index.json has no .versions list of version names"; shape_ok=0; }
+    cat_has '(.aliases | type) == "object" and (.aliases | length) > 0' \
+      || { miss "/schema/index.json has no .aliases object"; shape_ok=0; }
+    cat_has '(.schemas | type) == "array" and (.schemas | length) > 0 and all(.schemas[]; (.canonical | type) == "string")' \
+      || { miss "/schema/index.json has no .schemas list with a canonical address each"; shape_ok=0; }
+    cat_has '(.canonicalBase | type) == "string" and (.canonicalBase | length) > 0' \
+      || { miss "/schema/index.json has no .canonicalBase"; shape_ok=0; }
+  fi
+
+  if [ "$shape_ok" -eq 1 ]; then
+    versions="$(jq -r '.versions[]' "$catalog")"
     for v in $versions; do
       need_dir "schema/$v"
       need_file "schema/$v/mif.schema.json"
     done
 
-    aliases="$(jq -r '.aliases | keys[]' "$site/schema/index.json")"
+    aliases="$(jq -r '.aliases | keys[]' "$catalog")"
     major_aliases=0
     for a in $aliases; do
       need_dir "schema/$a"
@@ -90,8 +141,8 @@ if [ -f "$site/schema/index.json" ]; then
     [ "$major_aliases" -ge 1 ] || miss "no major alias folder (/schema/v*/) named in /schema/index.json"
 
     # Every address the catalog names under its own base must be a file here.
-    base="$(jq -r '.canonicalBase' "$site/schema/index.json")"
-    urls="$(jq -r '.schemas[] | .canonical, (.versioned // {} | .[])' "$site/schema/index.json")"
+    base="$(jq -r '.canonicalBase' "$catalog")"
+    urls="$(jq -r '.schemas[] | .canonical, ((.versioned // {}) | if type == "object" then .[] else empty end) | strings' "$catalog")"
     named=0
     for u in $urls; do
       case "$u" in
@@ -99,6 +150,7 @@ if [ -f "$site/schema/index.json" ]; then
         *) miss "/schema/index.json names an address outside $base: $u" ;;
       esac
     done
+    [ "$named" -gt 0 ] || miss "/schema/index.json names no schema files"
     echo "check-site: schema catalog: $(echo "$versions" | wc -w | tr -d ' ') versions, $(echo "$aliases" | wc -w | tr -d ' ') aliases, $named named files"
   fi
 fi
@@ -118,6 +170,7 @@ while IFS= read -r -d '' f; do
   fi
 done < <(find "$spec" -type f -print0)
 echo "check-site: $spec_files spec files compared with the site"
+[ "$spec_files" -gt 0 ] || miss "no spec files were found to compare in --spec: $spec"
 
 # --- The other sections, and what must not be there --------------------------
 need_file docs/index.html
@@ -127,8 +180,4 @@ fi
 need_file .nojekyll
 [ ! -e "$site/CNAME" ] || miss "/CNAME must not be in the composed site"
 
-if [ "$failures" -gt 0 ]; then
-  echo "check-site: $failures check(s) failed" >&2
-  exit 1
-fi
-echo "check-site: all checks passed"
+finish

@@ -51,17 +51,77 @@ warn() {
 [ -n "$spec" ] && [ -n "$landing" ] && [ -n "$docs" ] && [ -n "$out" ] \
   || fail "--spec, --landing, --docs and --out are all required"
 
+# A trailing slash on a folder argument must not change any path below.
+strip_slashes() {
+  local p="$1"
+  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  printf '%s' "$p"
+}
+spec="$(strip_slashes "$spec")"
+landing="$(strip_slashes "$landing")"
+docs="$(strip_slashes "$docs")"
+out="$(strip_slashes "$out")"
+if [ -n "$harness" ]; then harness="$(strip_slashes "$harness")"; fi
+
 # The two root files the landing replaces. Nothing else may overlap.
 landing_files="index.html favicon.svg"
 
+[ -d "$spec" ] || fail "--spec is not a folder: $spec"
+[ -d "$landing" ] || fail "--landing is not a folder: $landing"
+[ -d "$docs" ] || fail "--docs is not a folder: $docs"
 [ -f "$spec/index.html" ] || fail "spec build has no index.html: $spec"
 [ -f "$docs/index.html" ] || fail "doc-site build has no index.html: $docs"
 for f in $landing_files; do
   [ -f "$landing/$f" ] || fail "landing source has no $f: $landing"
 done
 if [ -n "$harness" ]; then
+  [ -d "$harness" ] || fail "--research-harness is not a folder: $harness"
   [ -f "$harness/index.html" ] || fail "research-harness build has no index.html: $harness"
 fi
+
+# --- --out must be apart from every source, before anything is deleted --------
+# --out is removed and rebuilt, so it must not be a source, hold a source, or
+# sit inside one. Compared as physical paths, so "..", "." and symlinked
+# parents cannot hide an overlap. Its parent folder must already exist.
+physical() { (cd "$1" 2> /dev/null && pwd -P); }
+out_parent="$(physical "$(dirname "$out")")" \
+  || fail "the parent folder of --out does not exist: $out"
+out_name="$(basename "$out")"
+case "$out_name" in
+  . | ..) out_abs="$(physical "$out")" || fail "--out cannot be resolved: $out" ;;
+  *) out_abs="${out_parent%/}/$out_name" ;;
+esac
+if [ -d "$out" ]; then out_abs="$(physical "$out")"; fi
+[ "$out_abs" != "/" ] || fail "--out must not be the filesystem root"
+for src in "$spec" "$landing" "$docs" "$harness"; do
+  [ -n "$src" ] || continue
+  src_abs="$(physical "$src")" || fail "source folder cannot be resolved: $src"
+  case "$out_abs/" in
+    "$src_abs/"*) fail "--out ($out_abs) is, or sits inside, a source folder ($src_abs); nothing deleted" ;;
+  esac
+  case "$src_abs/" in
+    "$out_abs/"*) fail "--out ($out_abs) contains a source folder ($src_abs); nothing deleted" ;;
+  esac
+done
+
+# --- No symlinks in any source ------------------------------------------------
+# The collision list below is built with `find -type f`, which does not see
+# symlinks, and the Pages upload would publish a symlink's target unchecked.
+symlinks=0
+for src in "$spec" "$docs" "$harness"; do
+  [ -n "$src" ] || continue
+  while IFS= read -r link; do
+    echo "assemble-site: symlink in a source build: $link" >&2
+    symlinks=$((symlinks + 1))
+  done < <(find "$src/." -type l)
+done
+for f in $landing_files; do
+  if [ -L "$landing/$f" ]; then
+    echo "assemble-site: landing file is a symlink: $landing/$f" >&2
+    symlinks=$((symlinks + 1))
+  fi
+done
+[ "$symlinks" -eq 0 ] || fail "$symlinks symlink(s) in the sources; nothing assembled"
 
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 

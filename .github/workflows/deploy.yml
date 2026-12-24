@@ -23,16 +23,32 @@ name: Deploy Pages site
 #   - push to main here, or a manual run (workflow_dispatch);
 #   - repository_dispatch `source-updated`   <- sent by research-harness-template on merge;
 #   - repository_dispatch `mif-spec-updated` <- for the MIF repo to send on merge
-#     (the sending job in MIF is a later step; nothing sends this event yet).
+#     (the sending job in MIF is a later step; nothing sends this event yet);
+#   - repository_dispatch `ontology-corpus-released` <- the type the `ontologies`
+#     release workflow already sends to MIF (sending it to THIS repo is a later
+#     step; nothing sends it here yet).
 #   `.github` and `doc-site` send nothing, by standing decision: after a merge
-#   there, run this workflow by hand.
+#   there, run this workflow by hand. There is deliberately NO schedule: a
+#   scheduled run would also publish `.github` and `doc-site` changes. MIF's own
+#   deploy has a daily schedule (37 4 * * *) as a backstop for a missed
+#   ontology dispatch; this workflow has no equivalent yet.
+#
+# The deploy is all or nothing, on purpose. If the spec build or the ontology
+# attestation check fails, the whole run fails and the previously published
+# site stays up. Publishing without the spec would remove schema addresses, so
+# that is never done. The cost: while the spec build is broken, a landing or
+# docs fix cannot be published either.
+#
+# Only a run on main deploys; a manual run from another branch builds and
+# checks, and stops there.
 #
 # Cross-repo source checkouts are authenticated via the org `pages` GitHub App
 # (one of the six least-privilege apps, ADR-011) using an installation token,
 # never the default GITHUB_TOKEN. The spec build vendors the attested ontology
 # corpus exactly as MIF's own deploy does (MIF ADR-019), with the same read-only
-# `ci` app token MIF uses for that step. The Pages deploy itself uses the run's
-# ephemeral OIDC token.
+# `ci` app token MIF uses for that step. Both tokens are narrowed at mint time
+# to the permissions the steps use. The Pages deploy itself uses the run's
+# ephemeral OIDC token, granted to the deploy job only.
 
 on:
   push:
@@ -41,13 +57,13 @@ on:
   # Allow the source repos to trigger a redeploy via repository_dispatch.
   #   source-updated   - research-harness-template (existing)
   #   mif-spec-updated - MIF (the specification)
+  #   ontology-corpus-released - ontologies (a new attested corpus release)
   repository_dispatch:
-    types: [source-updated, mif-spec-updated]
+    types: [source-updated, mif-spec-updated, ontology-corpus-released]
 
+# Least privilege: each job states what it needs.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -56,6 +72,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # actions/configure-pages reads this repo's Pages site (repos.getPages)
+      # with the default token.
+      pages: read
     steps:
       - name: Mint a pages app installation token (cross-repo checkout)
         id: app-token
@@ -69,6 +90,8 @@ jobs:
             MIF
             doc-site
             research-harness-template
+          # The token is used only to read the four source repos.
+          permission-contents: read
 
       - name: Check out the Pages-root repo
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -129,12 +152,20 @@ jobs:
           private-key: ${{ secrets.CI_CLIENT_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ontologies
+          # Release list and download need contents; `gh attestation verify`
+          # needs attestations.
+          permission-contents: read
+          permission-attestations: read
 
+      # On an `ontology-corpus-released` dispatch the release ref comes from the
+      # event, as in MIF's deploy; on every other event it is empty and the
+      # script takes the latest release.
       - name: Vendor the ontology corpus into the spec (MIF ADR-019)
         working-directory: src/spec
         env:
           GH_TOKEN: ${{ steps.ci-token.outputs.token }}
-        run: python3 scripts/vendor-ontologies.py
+          ONTOLOGY_REF: ${{ github.event.action == 'ontology-corpus-released' && github.event.client_payload.ref || '' }}
+        run: python3 scripts/vendor-ontologies.py "$ONTOLOGY_REF"
 
       - name: Build the MIF specification (base /)
         working-directory: src/spec
@@ -181,7 +212,11 @@ jobs:
 
   deploy:
     needs: build
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

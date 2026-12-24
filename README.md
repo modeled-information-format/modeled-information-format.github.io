@@ -28,7 +28,7 @@ carries the spec at the same paths ahead of a domain move, so that every
 | --- | --- |
 | `specification/`, `ns/`, `schema/`, `ontologies/` | kept, same paths |
 | `_astro/`, `pagefind/` | kept: the spec pages' assets and search index (`/docs/` has its own under `/docs/`) |
-| `404.html` | kept: becomes the site's not-found page (the site had none) |
+| `404.html` | kept: becomes the not-found page for the **whole org root**, misses under `/docs/` and `/research-harness-template/` included (the site had none; a miss showed GitHub's default page). It carries the spec's header and sidebar |
 | `sitemap-index.xml`, `sitemap-0.xml` | kept: the spec's sitemap, naming `mif-spec.dev` addresses |
 | `llms.txt`, `llms-small.txt`, `llms-full.txt` | kept: the spec's (`/docs/` has its own under `/docs/`) |
 | `og-image.jpg`, `og-image-dark.jpg` | kept |
@@ -49,6 +49,14 @@ Known limits, left for the later steps:
   composed site but are **not reachable** at this address while that project
   site exists. `scripts/assemble-site.sh` prints a warning for it on every
   build. This must be settled before the domain moves.
+- Every repository with Pages enabled claims `/<name>/` on the org site, and
+  after a domain move on `mif-spec.dev` too.
+  [`scripts/project-sites.txt`](scripts/project-sites.txt) lists them, read
+  from the GitHub API. In particular `/MIF/` stays claimed by the `MIF`
+  repo's own project site until its Pages is turned off.
+- `scripts/check-site.sh` asserts `.nojekyll` in `_site/`, although the Pages
+  artifact upload leaves dotfiles out. That has no effect here: a
+  workflow-built site is never run through Jekyll.
 
 ## How it deploys
 
@@ -67,7 +75,24 @@ the research-harness docs, then calls two scripts:
   version or alias folder named in that catalog (`latest/`, `v1/`, ...), any
   file the catalog names, the namespace documents under `ns/`,
   `specification/overview/`, or if `/index.html` is not the landing page. It
-  also compares every file of the spec build with `_site/`.
+  also compares every file of the spec build with `_site/`, and fails if
+  there was nothing to compare.
+
+Both scripts refuse a symlink in any source, and `assemble-site.sh` refuses an
+`--out` that is a source folder, holds one, or sits inside one.
+[`scripts/test-scripts.sh`](scripts/test-scripts.sh) runs both against small
+fake folders; run it after changing either.
+
+### The deploy is all or nothing
+
+If the spec build or the ontology attestation check fails, the whole run fails
+and the previously published site stays up. That is deliberate: publishing
+without the spec would remove schema addresses. The consequence is that a
+landing or docs fix **cannot be published while the spec build is broken**;
+the spec build has to be repaired first.
+
+Only a run on `main` deploys. A manual run from another branch builds and
+checks, and stops there.
 
 To reproduce the composition locally, build each source and run the same two
 scripts:
@@ -87,7 +112,21 @@ All actions are SHA-pinned per the org Actions policy.
 | this repo | push to `main`, or a manual run (`workflow_dispatch`) |
 | `research-harness-template` | `repository_dispatch` of type `source-updated`, sent on merge |
 | `MIF` | `repository_dispatch` of type `mif-spec-updated` (accepted here; the sending job in `MIF` is not added yet) |
+| `ontologies` | `repository_dispatch` of type `ontology-corpus-released` (accepted here; the `ontologies` release workflow sends it to `MIF` only, not yet to this repo) |
 | `.github`, `doc-site` | none, by decision: run the workflow by hand after a merge |
+
+There is no schedule, on purpose: a scheduled run would also publish `.github`
+and `doc-site` changes, which stay manual.
+
+**To close before the domain moves.** The `MIF` repo's own deploy, which
+serves `mif-spec.dev` today, rebuilds on three things. The composed site does
+not yet have all of them:
+
+| MIF's deploy rebuilds on | Composed site today |
+| --- | --- |
+| push to `MIF` `main` | **missing**: `mif-spec-updated` is accepted, but `MIF` does not send it yet |
+| `repository_dispatch` `ontology-corpus-released` from `ontologies` | **missing**: accepted, but `ontologies` does not send it here yet |
+| daily schedule `37 4 * * *` (backstop for a missed ontology dispatch) | **missing**, and not added: see above. Without it, a missed dispatch is picked up only by the next run for any other reason |
 
 ### Credentials
 
@@ -99,12 +138,14 @@ one of the six least-privilege apps (ADR-011), using
 - `secrets.PAGES_CLIENT_APP_PRIVATE_KEY`: the app's private key
 
 The token is scoped to `.github`, `MIF`, `doc-site` and
-`research-harness-template`, and is used only to read them. The spec's
+`research-harness-template`, and narrowed to `contents: read`. The spec's
 ontology-vendoring step uses the read-only `ci` app
 (`vars.CI_CLIENT_APP_ID`, `secrets.CI_CLIENT_APP_PRIVATE_KEY`), scoped to
-`ontologies`, as the `MIF` repo's own deploy does. This repo is checked out
-with the default token, and the Pages deployment step uses the run's ephemeral
-OIDC token.
+`ontologies` and narrowed to `contents: read` and `attestations: read`, as the
+`MIF` repo's own deploy does. This repo is checked out with the default token.
+The `build` job holds `contents: read` and `pages: read`; only the `deploy`
+job holds `pages: write` and `id-token: write`, for the run's ephemeral OIDC
+token.
 
 ## Release process
 

@@ -1,11 +1,32 @@
-# Repositories in this organization that publish their own project Pages site
-# at https://modeled-information-format.github.io/<name>/ (source of truth:
-# doc-site's docs/reference/site-topology.md). GitHub serves that whole path
-# prefix from the project site, so the composed site cannot serve files there.
+# Every repository in this organization, other than this one, that has GitHub
+# Pages enabled. Each claims https://modeled-information-format.github.io/<name>/
+# and GitHub serves that whole path prefix from the project site, so the
+# composed site cannot serve files there. A repository with a custom domain is
+# listed too: /<name>/ on the org site is still claimed by it (it redirects to
+# the custom domain).
+#
 # scripts/assemble-site.sh warns when the spec build emits one of these names.
+#
+# Read from the GitHub API on 2026-12-24, not kept by hand. To regenerate, list
+# the organization's repositories and keep each whose Pages endpoint answers
+# (a 404 means no Pages):
+#
+#   gh api --paginate 'orgs/modeled-information-format/repos?per_page=100' -q '.[].name' |
+#     while read -r repo; do
+#       gh api "repos/modeled-information-format/$repo/pages" -q .html_url > /dev/null 2>&1 &&
+#         echo "$repo"
+#     done | grep -vx 'modeled-information-format.github.io' | LC_ALL=C sort
+#
+# (the token must be able to see private repositories, or they are missed)
+.github
+MIF
 claude-code-plugins
+gdlc
 mif-docs-plugin
 mif-release
 mif-retrieval
 mif-rs
+mnemonic
+obsidian-plugin
 ontologies
+structured-madr
