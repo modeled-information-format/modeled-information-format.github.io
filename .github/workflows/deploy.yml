@@ -1,27 +1,69 @@
 name: Deploy Pages site
 
-# Publishes the organization site at https://modeled-information-format.github.io
-#   /                    <- root landing, authored in the `.github` repo
+# Publishes the organization site at https://modeled-information-format.github.io,
+# composed from four sources:
+#   /                    <- root landing, authored in the `.github` repo (index.html, favicon.svg)
+#   /specification/, /ns/, /schema/, /ontologies/ and the spec's root files
+#                        <- the MIF specification, built from the `MIF` repo (Astro/Starlight,
+#                           base "/") at the SAME paths it has on its own site, mif-spec.dev
 #   /docs/               <- ecosystem documentation, built from the `doc-site` repo (Astro/Starlight, base "/docs")
 #   /research-harness-template/ <- research-harness-template docs, built from that repo (Astro/Starlight, base "/research-harness-template")
-# The MIF specification at mif-spec.dev is served separately from the `MIF` repo.
 #
-# Cross-repo source access is authenticated via the org `pages` GitHub App (one of
-# the five least-privilege apps, ADR-011) using an installation token — never the
-# default GITHUB_TOKEN. The Pages deploy itself uses the run's ephemeral OIDC token.
+# The spec is assembled first and the landing is placed over it, so the landing
+# page wins at "/". scripts/assemble-site.sh does the assembly and fails on any
+# path two sources both supply (other than index.html and favicon.svg);
+# scripts/check-site.sh then fails the deploy if any schema, namespace or
+# specification address is missing. Both run locally exactly as they run here.
+#
+# The custom domain has NOT moved: mif-spec.dev is still served by the `MIF`
+# repo's own Pages deploy. This site carries the spec at the same paths ahead
+# of a domain move, so that every mif-spec.dev address keeps resolving after it.
+#
+# What triggers a rebuild:
+#   - push to main here, or a manual run (workflow_dispatch);
+#   - repository_dispatch `source-updated`   <- sent by research-harness-template on merge;
+#   - repository_dispatch `mif-spec-updated` <- for the MIF repo to send on merge
+#     (the sending job in MIF is a later step; nothing sends this event yet);
+#   - repository_dispatch `ontology-corpus-released` <- the type the `ontologies`
+#     release workflow already sends to MIF (sending it to THIS repo is a later
+#     step; nothing sends it here yet).
+#   `.github` and `doc-site` send nothing, by standing decision: after a merge
+#   there, run this workflow by hand. There is deliberately NO schedule: a
+#   scheduled run would also publish `.github` and `doc-site` changes. MIF's own
+#   deploy has a daily schedule (37 4 * * *) as a backstop for a missed
+#   ontology dispatch; this workflow has no equivalent yet.
+#
+# The deploy is all or nothing, on purpose. If the spec build or the ontology
+# attestation check fails, the whole run fails and the previously published
+# site stays up. Publishing without the spec would remove schema addresses, so
+# that is never done. The cost: while the spec build is broken, a landing or
+# docs fix cannot be published either.
+#
+# Only a run on main deploys; a manual run from another branch builds and
+# checks, and stops there.
+#
+# Cross-repo source checkouts are authenticated via the org `pages` GitHub App
+# (one of the six least-privilege apps, ADR-011) using an installation token,
+# never the default GITHUB_TOKEN. The spec build vendors the attested ontology
+# corpus exactly as MIF's own deploy does (MIF ADR-019), with the same read-only
+# `ci` app token MIF uses for that step. Both tokens are narrowed at mint time
+# to the permissions the steps use. The Pages deploy itself uses the run's
+# ephemeral OIDC token, granted to the deploy job only.
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
   # Allow the source repos to trigger a redeploy via repository_dispatch.
+  #   source-updated   - research-harness-template (existing)
+  #   mif-spec-updated - MIF (the specification)
+  #   ontology-corpus-released - ontologies (a new attested corpus release)
   repository_dispatch:
-    types: [source-updated]
+    types: [source-updated, mif-spec-updated, ontology-corpus-released]
 
+# Least privilege: each job states what it needs.
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -30,6 +72,11 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # actions/configure-pages reads this repo's Pages site (repos.getPages)
+      # with the default token.
+      pages: read
     steps:
       - name: Mint a pages app installation token (cross-repo checkout)
         id: app-token
@@ -40,8 +87,11 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: |
             .github
+            MIF
             doc-site
             research-harness-template
+          # The token is used only to read the four source repos.
+          permission-contents: read
 
       - name: Check out the Pages-root repo
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -53,6 +103,14 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/.github
           path: src/landing
+          token: ${{ steps.app-token.outputs.token }}
+          persist-credentials: false
+
+      - name: Check out the MIF specification repo (default branch)
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: ${{ github.repository_owner }}/MIF
+          path: src/spec
           token: ${{ steps.app-token.outputs.token }}
           persist-credentials: false
 
@@ -78,8 +136,42 @@ jobs:
           node-version: '24'
           cache: npm
           cache-dependency-path: |
+            src/spec/package-lock.json
             src/doc-site/package-lock.json
             src/research-harness/package-lock.json
+
+      # The spec is built exactly as MIF's own deploy.yml builds it: vendor the
+      # attested ontology corpus (fail-closed; MIF ADR-019), then npm ci and
+      # npm run build on the same Node version. The build also generates the
+      # versioned schema mirror into dist/schema/.
+      - name: Mint a token for the cross-repo ontologies read (ci app)
+        id: ci-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.CI_CLIENT_APP_ID }}
+          private-key: ${{ secrets.CI_CLIENT_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ontologies
+          # Release list and download need contents; `gh attestation verify`
+          # needs attestations.
+          permission-contents: read
+          permission-attestations: read
+
+      # On an `ontology-corpus-released` dispatch the release ref comes from the
+      # event, as in MIF's deploy; on every other event it is empty and the
+      # script takes the latest release.
+      - name: Vendor the ontology corpus into the spec (MIF ADR-019)
+        working-directory: src/spec
+        env:
+          GH_TOKEN: ${{ steps.ci-token.outputs.token }}
+          ONTOLOGY_REF: ${{ github.event.action == 'ontology-corpus-released' && github.event.client_payload.ref || '' }}
+        run: python3 scripts/vendor-ontologies.py "$ONTOLOGY_REF"
+
+      - name: Build the MIF specification (base /)
+        working-directory: src/spec
+        run: |
+          npm ci
+          npm run build
 
       - name: Build doc-site (base /docs)
         working-directory: src/doc-site
@@ -93,20 +185,22 @@ jobs:
           npm ci
           npm run build
 
-      - name: Assemble the published site
+      - name: Assemble the published site (fails on a path collision)
         run: |
-          rm -rf _site
-          mkdir -p _site/docs
-          # Root landing from the .github repo
-          cp src/landing/index.html _site/index.html
-          cp src/landing/favicon.svg _site/favicon.svg
-          # Ecosystem docs under /docs (Astro built with base "/docs")
-          cp -R src/doc-site/dist/. _site/docs/
-          # Research-harness docs under /research-harness-template (Astro built with base "/research-harness-template")
-          mkdir -p _site/research-harness-template
-          cp -R src/research-harness/dist/. _site/research-harness-template/
-          # Skip Jekyll so Astro's _astro/ assets are served verbatim
-          touch _site/.nojekyll
+          scripts/assemble-site.sh \
+            --spec src/spec/dist \
+            --landing src/landing \
+            --docs src/doc-site/dist \
+            --research-harness src/research-harness/dist \
+            --out _site
+
+      - name: Assert every spec address and the landing page are present
+        run: |
+          scripts/check-site.sh \
+            --site _site \
+            --spec src/spec/dist \
+            --landing src/landing \
+            --research-harness
 
       - name: Configure Pages
         uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
@@ -118,7 +212,11 @@ jobs:
 
   deploy:
     needs: build
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
