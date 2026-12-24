@@ -1,0 +1,11 @@
+# Repositories in this organization that publish their own project Pages site
+# at https://modeled-information-format.github.io/<name>/ (source of truth:
+# doc-site's docs/reference/site-topology.md). GitHub serves that whole path
+# prefix from the project site, so the composed site cannot serve files there.
+# scripts/assemble-site.sh warns when the spec build emits one of these names.
+claude-code-plugins
+mif-docs-plugin
+mif-release
+mif-retrieval
+mif-rs
+ontologies
