@@ -29,4 +29,5 @@ mif-rs
 mnemonic
 obsidian-plugin
 ontologies
+rules-management
 structured-madr
